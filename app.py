@@ -167,33 +167,43 @@ def _format_countdown(seconds: float) -> str:
 
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_live_calendar() -> list[EconomicEvent]:
-    url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    urls = [
+        "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+        "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+    ]
     events: list[EconomicEvent] = []
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        for item in raw:
-            impact_str = str(item.get("impact", "Low")).upper()
-            if impact_str not in ("HIGH", "MEDIUM", "LOW"):
-                continue
-            dt = datetime.fromisoformat(item["date"]).astimezone(timezone.utc)
-            title = str(item.get("title", ""))
-            inverse = any(k in title.lower() for k in ("unemployment", "jobless", "inventories"))
-            events.append(
-                EconomicEvent(
-                    currency=str(item.get("country", "")).upper(),
-                    title=title,
-                    timestamp_utc=dt,
-                    impact=impact_str,  # type: ignore[arg-type]
-                    forecast=_parse_cal_number(item.get("forecast")),
-                    previous=_parse_cal_number(item.get("previous")),
-                    actual=_parse_cal_number(item.get("actual")),
-                    higher_is_bullish=not inverse,
+    seen_keys: set[tuple[str, str, str]] = set()
+    for url in urls:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            for item in raw:
+                impact_str = str(item.get("impact", "Low")).upper()
+                if impact_str not in ("HIGH", "MEDIUM", "LOW"):
+                    continue
+                dt = datetime.fromisoformat(item["date"]).astimezone(timezone.utc)
+                title = str(item.get("title", ""))
+                ccy = str(item.get("country", "")).upper()
+                dedup_key = (ccy, title, dt.isoformat())
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                inverse = any(k in title.lower() for k in ("unemployment", "jobless", "inventories"))
+                events.append(
+                    EconomicEvent(
+                        currency=ccy,
+                        title=title,
+                        timestamp_utc=dt,
+                        impact=impact_str,  # type: ignore[arg-type]
+                        forecast=_parse_cal_number(item.get("forecast")),
+                        previous=_parse_cal_number(item.get("previous")),
+                        actual=_parse_cal_number(item.get("actual")),
+                        higher_is_bullish=not inverse,
+                    )
                 )
-            )
-    except Exception:
-        pass
+        except Exception:
+            continue
     return events
 
 
@@ -716,13 +726,14 @@ dubai_str = (now_utc + timedelta(hours=4)).strftime("%H:%M:%S GST")
 
 with st.sidebar:
     st.header("Agent Controls")
-    mode: Mode = st.radio("Trading Mode", ["intraday", "swing"], index=0)
-    news_window_label = st.selectbox(
+    mode: Mode = st.radio("Trading Mode", ["intraday", "swing"], index=0, horizontal=True)
+    news_window_label = st.radio(
         "News Countdown Window",
-        ["24 Hours", "3 Days", "This Week (7 Days)"],
+        ["24 Hours", "3 Days", "7 Days"],
         index=2,
+        horizontal=True,
     )
-    news_window_hours = {"24 Hours": 24, "3 Days": 72, "This Week (7 Days)": 168}[news_window_label]
+    news_window_hours = {"24 Hours": 24, "3 Days": 72, "7 Days": 168}[news_window_label]
     auto_refresh = st.checkbox("Auto-Refresh (every 2 mins)", value=True)
     if st.button("Scan Market Now", use_container_width=True):
         st.cache_data.clear()
@@ -801,7 +812,7 @@ else:
     st.info(f"No High-Impact Forex or Crude Oil Inventory releases in the next {news_window_label}.")
 
 if upcoming_events:
-    with st.expander(f"Upcoming Economic Calendar ({len(upcoming_events)} events in next {news_window_label})", expanded=False):
+    with st.expander(f"Upcoming Economic Calendar ({len(upcoming_events)} events in next {news_window_label})", expanded=True):
         cal_rows = [
             {
                 "Countdown": _format_countdown((ev.timestamp_utc - now_utc).total_seconds()),
