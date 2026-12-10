@@ -154,6 +154,17 @@ def _parse_cal_number(val: object) -> Optional[float]:
         return None
 
 
+def _format_countdown(seconds: float) -> str:
+    total_mins = max(0, int(seconds // 60))
+    days, rem = divmod(total_mins, 1440)
+    hours, mins = divmod(rem, 60)
+    if days > 0:
+        return f"in {days}d {hours}h {mins}m"
+    if hours > 0:
+        return f"in {hours}h {mins}m"
+    return f"in {mins}m"
+
+
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_live_calendar() -> list[EconomicEvent]:
     url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
@@ -361,7 +372,6 @@ def fetch_auto_market_stances(events_key: int, dxy_score: float) -> tuple[dict[s
         comm_bias[sym] = clamped
         evidence[ASSET_LABELS[sym]] = hits
 
-    # Deduplicate headlines for display
     seen: set[str] = set()
     unique_news: list[str] = []
     for h in cb_headlines + comm_headlines:
@@ -707,11 +717,20 @@ dubai_str = (now_utc + timedelta(hours=4)).strftime("%H:%M:%S GST")
 with st.sidebar:
     st.header("Agent Controls")
     mode: Mode = st.radio("Trading Mode", ["intraday", "swing"], index=0)
-    balance = st.number_input("Demo Balance ($)", min_value=100.0, value=10_000.0, step=500.0)
-    risk_pct = st.slider("Risk per Trade (%)", min_value=0.25, max_value=2.0, value=1.0, step=0.25)
+    news_window_label = st.selectbox(
+        "News Countdown Window",
+        ["24 Hours", "3 Days", "This Week (7 Days)"],
+        index=2,
+    )
+    news_window_hours = {"24 Hours": 24, "3 Days": 72, "This Week (7 Days)": 168}[news_window_label]
     auto_refresh = st.checkbox("Auto-Refresh (every 2 mins)", value=True)
     if st.button("Scan Market Now", use_container_width=True):
         st.cache_data.clear()
+
+    with st.expander("Exness Lot Size Settings", expanded=False):
+        st.caption("Used only to calculate exact Exness lot sizes for each 1:3 signal.")
+        balance = st.number_input("Exness Account Balance ($)", min_value=100.0, value=10_000.0, step=500.0)
+        risk_pct = st.slider("Risk per Trade (%)", min_value=0.25, max_value=2.0, value=1.0, step=0.25)
 
 cfg = CONFIGS[mode]
 
@@ -766,15 +785,36 @@ c2.metric("Macro Flow", dxy_summary)
 c3.metric("USD Risk Cap", f"{usd_used} / {MAX_USD_CORRELATED_SIGNALS}")
 c4.metric("1R Risk -> +3R Reward", f"${balance * risk_pct / 100:,.0f} -> ${balance * risk_pct / 100 * 3:,.0f}")
 
-upcoming_high = [
-    ev for ev in events
-    if (ev.impact == "HIGH" or "crude oil inventories" in ev.title.lower())
-    and 0 <= (ev.timestamp_utc - now_utc).total_seconds() <= 86400
-][:5]
-if upcoming_high:
-    st.warning("Upcoming High-Impact News (24h): " + " | ".join(f"{e.currency} {e.title} ({int((e.timestamp_utc - now_utc).total_seconds() // 60)}m)" for e in upcoming_high))
+upcoming_events = sorted(
+    [
+        ev for ev in events
+        if (ev.impact in ("HIGH", "MEDIUM") or "crude oil inventories" in ev.title.lower())
+        and 0 <= (ev.timestamp_utc - now_utc).total_seconds() <= news_window_hours * 3600
+    ],
+    key=lambda e: e.timestamp_utc,
+)
+next_high = next((e for e in upcoming_events if e.impact == "HIGH" or "crude oil inventories" in e.title.lower()), None)
+if next_high is not None:
+    cd_str = _format_countdown((next_high.timestamp_utc - now_utc).total_seconds())
+    st.warning(f"Next High-Impact News: **{next_high.currency} — {next_high.title}** ({cd_str})")
 else:
-    st.success("No High-Impact Forex or Crude Oil Inventory releases in the next 24h.")
+    st.info(f"No High-Impact Forex or Crude Oil Inventory releases in the next {news_window_label}.")
+
+if upcoming_events:
+    with st.expander(f"Upcoming Economic Calendar ({len(upcoming_events)} events in next {news_window_label})", expanded=False):
+        cal_rows = [
+            {
+                "Countdown": _format_countdown((ev.timestamp_utc - now_utc).total_seconds()),
+                "Time (GST)": (ev.timestamp_utc + timedelta(hours=4)).strftime("%a %d %b %H:%M"),
+                "Currency": ev.currency,
+                "Impact": ev.impact,
+                "Event": ev.title,
+                "Forecast": ev.forecast if ev.forecast is not None else "-",
+                "Previous": ev.previous if ev.previous is not None else "-",
+            }
+            for ev in upcoming_events[:15]
+        ]
+        st.dataframe(pd.DataFrame(cal_rows), use_container_width=True, hide_index=True)
 
 active = [s for s in signals if s.action in ("BUY", "SELL")]
 if active:
