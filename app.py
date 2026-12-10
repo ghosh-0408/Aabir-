@@ -3,6 +3,8 @@ Institutional 1:3 Forex & Commodities AI Web App (Streamlit Cloud)
 ------------------------------------------------------------------
 Deploy for free on Streamlit Community Cloud (share.streamlit.io).
 Runs 100% in the cloud with zero laptop RAM/SSD usage.
+Central Bank Stances and Commodity Biases are automatically derived
+from live market news, economic calendar surprises, and macro flows.
 """
 
 from __future__ import annotations
@@ -10,10 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import re
 import time
 from typing import Literal, Optional
+import urllib.parse
 import urllib.request
 import warnings
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pandas as pd
@@ -207,6 +212,164 @@ def fetch_dxy_and_yield_bias() -> tuple[float, str]:
     except Exception:
         pass
     return score, (" | ".join(notes) if notes else "DXY/US10Y unavailable")
+
+
+def _fetch_google_news_rss(query: str, max_items: int = 12) -> list[str]:
+    encoded = urllib.parse.quote(query)
+    url = f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    headlines: list[str] = []
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            xml_bytes = resp.read()
+        root = ET.fromstring(xml_bytes)
+        for item in root.findall(".//item")[:max_items]:
+            title_el = item.find("title")
+            if title_el is not None and title_el.text:
+                clean = re.sub(r"\s+-\s+[^-]+$", "", title_el.text.strip())
+                if clean:
+                    headlines.append(clean)
+    except Exception:
+        pass
+    return headlines
+
+
+def _fetch_yf_headlines(tickers: list[str], max_per_ticker: int = 4) -> list[str]:
+    headlines: list[str] = []
+    for sym in tickers:
+        try:
+            news_items = yf.Ticker(sym).news or []
+            for item in news_items[:max_per_ticker]:
+                content = item.get("content") if isinstance(item, dict) else None
+                title = (
+                    content.get("title")
+                    if isinstance(content, dict) and content.get("title")
+                    else (item.get("title") if isinstance(item, dict) else None)
+                )
+                if title:
+                    headlines.append(str(title).strip())
+        except Exception:
+            continue
+    return headlines
+
+
+def _score_headline_sentiment(headlines: list[str], entity_terms: tuple[str, ...], bull_terms: tuple[str, ...], bear_terms: tuple[str, ...]) -> tuple[float, list[str]]:
+    score = 0.0
+    matched: list[str] = []
+    for h in headlines:
+        hl = h.lower()
+        if not any(t in hl for t in entity_terms):
+            continue
+        b_hits = sum(1 for w in bull_terms if w in hl)
+        s_hits = sum(1 for w in bear_terms if w in hl)
+        if b_hits > s_hits:
+            score += 1.0
+            matched.append(h)
+        elif s_hits > b_hits:
+            score -= 1.0
+            matched.append(h)
+    return score, matched[:3]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_auto_market_stances(events_key: int, dxy_score: float) -> tuple[dict[str, PolicyStance], dict[str, float], dict[str, list[str]]]:
+    """
+    Automatically derives Central Bank Stances and Commodity Macro Biases
+    from live Google News RSS, Yahoo Finance headlines, ForexFactory surprises,
+    and DXY/US10Y macro flow.
+    """
+    _ = events_key
+    events = fetch_live_calendar()
+    now_utc = datetime.now(timezone.utc)
+
+    cb_headlines = _fetch_google_news_rss(
+        '(Fed OR "Federal Reserve" OR ECB OR BOE OR BOJ OR RBA OR "Bank of Canada") (rate OR hawkish OR dovish OR inflation OR cut OR hike) when:3d',
+        max_items=20,
+    ) + _fetch_yf_headlines(["DX-Y.NYB", "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X"], max_per_ticker=3)
+
+    comm_headlines = _fetch_google_news_rss(
+        '(gold OR silver OR copper OR "crude oil" OR WTI OR OPEC) (price OR rally OR drop OR supply OR demand OR inventory) when:2d',
+        max_items=20,
+    ) + _fetch_yf_headlines(["GC=F", "SI=F", "HG=F", "CL=F"], max_per_ticker=4)
+
+    hawk_words = ("hawkish", "rate hike", "hike", "tighten", "higher for longer", "hot inflation", "sticky inflation", "hold rates", "pause cuts", "strong jobs", "beats")
+    dove_words = ("dovish", "rate cut", "cut rates", "easing", "pivot", "cooling inflation", "slowdown", "recession", "weak jobs", "stimulus", "misses")
+
+    ccy_terms: dict[str, tuple[str, ...]] = {
+        "USD": ("fed", "fomc", "powell", "usd", "dollar", "u.s. inflation", "us cpi", "payroll"),
+        "EUR": ("ecb", "lagarde", "eurozone", "eur/usd", "euro "),
+        "GBP": ("boe", "bank of england", "bailey", "uk inflation", "gbp", "pound"),
+        "JPY": ("boj", "bank of japan", "ueda", "yen", "japan inflation", "usd/jpy"),
+        "AUD": ("rba", "reserve bank of australia", "aussie", "aud"),
+        "CAD": ("boc", "bank of canada", "loonie", "cad"),
+    }
+
+    stances: dict[str, PolicyStance] = {}
+    evidence: dict[str, list[str]] = {}
+
+    for ccy, terms in ccy_terms.items():
+        news_score, hits = _score_headline_sentiment(cb_headlines, terms, hawk_words, dove_words)
+
+        cal_score = 0.0
+        for ev in events:
+            if ev.currency != ccy or ev.actual is None or ev.forecast is None or "inventories" in ev.title.lower():
+                continue
+            age_h = (now_utc - ev.timestamp_utc).total_seconds() / 3600.0
+            if 0 <= age_h <= 72:
+                diff = ev.actual - ev.forecast
+                if not ev.higher_is_bullish:
+                    diff = -diff
+                w = 1.5 if ev.impact == "HIGH" else (0.75 if ev.impact == "MEDIUM" else 0.25)
+                cal_score += w if diff > 0 else (-w if diff < 0 else 0.0)
+
+        macro_adj = (0.5 * dxy_score) if ccy == "USD" else 0.0
+        total = news_score + cal_score + macro_adj
+        if total >= 1.0:
+            stances[ccy] = "HAWKISH"
+        elif total <= -1.0:
+            stances[ccy] = "DOVISH"
+        else:
+            stances[ccy] = "NEUTRAL"
+        evidence[ccy] = hits
+
+    comm_bull = ("rally", "surge", "jump", "gain", "bullish", "safe haven", "safe-haven", "supply cut", "opec cut", "draw", "shortage", "record high", "stimulus", "demand")
+    comm_bear = ("drop", "fall", "slump", "tumble", "selloff", "bearish", "glut", "oversupply", "inventory build", "weak demand", "slowdown", "strong dollar")
+
+    comm_terms: dict[str, tuple[str, ...]] = {
+        "GC=F": ("gold", "xau", "bullion"),
+        "SI=F": ("silver", "xag"),
+        "HG=F": ("copper", "industrial metal"),
+        "CL=F": ("oil", "wti", "crude", "opec", "brent"),
+    }
+
+    comm_bias: dict[str, float] = {}
+    for sym, terms in comm_terms.items():
+        raw_score, hits = _score_headline_sentiment(comm_headlines, terms, comm_bull, comm_bear)
+        if sym in ("GC=F", "SI=F") and dxy_score < 0:
+            raw_score += 0.5
+        elif sym in ("GC=F", "SI=F") and dxy_score > 0:
+            raw_score -= 0.5
+
+        if sym == "CL=F":
+            for ev in events:
+                if "crude oil inventories" in ev.title.lower() and ev.actual is not None and ev.forecast is not None:
+                    age_h = (now_utc - ev.timestamp_utc).total_seconds() / 3600.0
+                    if 0 <= age_h <= 72:
+                        raw_score += 1.0 if ev.actual < ev.forecast else (-1.0 if ev.actual > ev.forecast else 0.0)
+
+        clamped = max(-2.0, min(2.0, round(raw_score * 2.0) / 2.0))
+        comm_bias[sym] = clamped
+        evidence[ASSET_LABELS[sym]] = hits
+
+    # Deduplicate headlines for display
+    seen: set[str] = set()
+    unique_news: list[str] = []
+    for h in cb_headlines + comm_headlines:
+        if h not in seen:
+            seen.add(h)
+            unique_news.append(h)
+    evidence["_ALL_HEADLINES"] = unique_news[:12]
+    return stances, comm_bias, evidence
 
 
 @st.cache_data(ttl=90, show_spinner=False)
@@ -536,8 +699,11 @@ def build_plotly_chart(ind: pd.DataFrame, s: TradeSignal) -> go.Figure:
 
 
 # ---------------------------------------------------------------------------
-# Streamlit UI
+# Live Data + Auto-Macro Ingestion
 # ---------------------------------------------------------------------------
+now_utc = datetime.now(timezone.utc)
+dubai_str = (now_utc + timedelta(hours=4)).strftime("%H:%M:%S GST")
+
 with st.sidebar:
     st.header("Agent Controls")
     mode: Mode = st.radio("Trading Mode", ["intraday", "swing"], index=0)
@@ -547,27 +713,12 @@ with st.sidebar:
     if st.button("Scan Market Now", use_container_width=True):
         st.cache_data.clear()
 
-    st.subheader("Central Bank Stance")
-    stance_opts: list[PolicyStance] = ["NEUTRAL", "HAWKISH", "DOVISH"]
-    stance: dict[str, PolicyStance] = {
-        ccy: st.selectbox(ccy, stance_opts, index=1 if ccy == "JPY" else 0, key=f"st_{ccy}")
-        for ccy in ["USD", "EUR", "GBP", "JPY", "AUD", "CAD"]
-    }
-    st.subheader("Commodity Bias")
-    comm_bias = {
-        "GC=F": st.slider("Gold (XAU)", -2.0, 2.0, 1.0, 0.5),
-        "SI=F": st.slider("Silver (XAG)", -2.0, 2.0, 0.5, 0.5),
-        "HG=F": st.slider("Copper", -2.0, 2.0, 0.0, 0.5),
-        "CL=F": st.slider("Crude Oil (WTI)", -2.0, 2.0, 0.0, 0.5),
-    }
-
-now_utc = datetime.now(timezone.utc)
-dubai_str = (now_utc + timedelta(hours=4)).strftime("%H:%M:%S GST")
 cfg = CONFIGS[mode]
 
-with st.spinner("Scanning live Forex, Commodities, DXY/10Y & Economic Calendar..."):
+with st.spinner("Scanning live Forex, Commodities, DXY/10Y, News & Economic Calendar..."):
     events = fetch_live_calendar()
     dxy_score, dxy_summary = fetch_dxy_and_yield_bias()
+    stance, comm_bias, news_evidence = fetch_auto_market_stances(len(events), dxy_score)
     macro = FundamentalAnalyzer(stance, comm_bias, events, dxy_score)
 
     raw_signals: list[TradeSignal] = []
@@ -581,6 +732,29 @@ with st.spinner("Scanning live Forex, Commodities, DXY/10Y & Economic Calendar..
             charts[ticker] = ind
 
     signals, usd_counts = apply_correlation_guard(raw_signals)
+
+with st.sidebar:
+    st.divider()
+    st.subheader("Live Central Bank Stance (Auto)")
+    st.caption("Derived automatically from live news, calendar surprises & DXY/US10Y.")
+    for ccy in ["USD", "EUR", "GBP", "JPY", "AUD", "CAD"]:
+        st_val = stance.get(ccy, "NEUTRAL")
+        badge = "🟢" if st_val == "HAWKISH" else ("🔴" if st_val == "DOVISH" else "⚪")
+        st.markdown(f"{badge} **{ccy}**: `{st_val}`")
+
+    st.subheader("Live Commodity Bias (Auto)")
+    for sym in ["GC=F", "SI=F", "HG=F", "CL=F"]:
+        val = comm_bias.get(sym, 0.0)
+        badge = "🟢" if val > 0 else ("🔴" if val < 0 else "⚪")
+        st.markdown(f"{badge} **{ASSET_LABELS[sym]}**: `{val:+.1f}`")
+
+    with st.expander("Live News Headlines Used"):
+        headlines = news_evidence.get("_ALL_HEADLINES", [])
+        if headlines:
+            for h in headlines:
+                st.caption(f"• {h}")
+        else:
+            st.caption("No recent RSS/Yahoo headlines returned; using calendar + DXY/10Y.")
 
 st.title("Institutional 1:3 Forex & Commodities AI Agent")
 sess_ok, sess_name = in_killzone(now_utc)
