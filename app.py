@@ -560,13 +560,20 @@ def add_indicators(df: pd.DataFrame, cfg: ModeConfig) -> pd.DataFrame:
     return data
 
 
-def detect_trend(row: pd.Series, cfg: ModeConfig) -> Literal["UPTREND", "DOWNTREND", "CHOPPY"]:
+def detect_trend(row: pd.Series, cfg: ModeConfig) -> Literal["UPTREND", "DOWNTREND", "BOUNCE", "PULLBACK", "CHOPPY"]:
     if pd.isna(row["ADX"]) or row["ADX"] < cfg.adx_min:
         return "CHOPPY"
-    if row["Close"] > row["EMA_slow"] and row["EMA_fast"] > row["EMA_mid"]:
-        return "UPTREND"
-    if row["Close"] < row["EMA_slow"] and row["EMA_fast"] < row["EMA_mid"]:
-        return "DOWNTREND"
+    c, e20, e50, e200 = row["Close"], row["EMA_fast"], row["EMA_mid"], row["EMA_slow"]
+    if c > e200:
+        if c < e20 and c < e50:
+            return "PULLBACK"
+        if e20 > e50 and c >= e50:
+            return "UPTREND"
+    if c < e200:
+        if c > e20 and c > e50:
+            return "BOUNCE"
+        if e20 < e50 and c <= e50:
+            return "DOWNTREND"
     return "CHOPPY"
 
 
@@ -725,6 +732,10 @@ def generate_signal(
         return _wait("Not enough candles for 200 EMA.")
     if np.isnan(atr) or atr <= 0 or adx_val < cfg.adx_min:
         return _wait(f"Low trend strength (ADX {adx_val:.1f} < {cfg.adx_min})", "NONE")
+    if trend == "BOUNCE":
+        return _wait(f"Counter-trend BOUNCE above EMA 20/50 below EMA 200 — NO SHORT (ADX {adx_val:.1f})", "NONE")
+    if trend == "PULLBACK":
+        return _wait(f"Counter-trend PULLBACK below EMA 20/50 above EMA 200 — NO LONG (ADX {adx_val:.1f})", "NONE")
     if trend == "CHOPPY":
         return _wait(f"EMA transition / mixed structure (ADX {adx_val:.1f})", "NONE")
     if htf_trend != trend:
