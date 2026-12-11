@@ -863,5 +863,16 @@ for idx, s in enumerate(signals):
             st.plotly_chart(build_plotly_chart(charts[s.pair], s), use_container_width=True)
 
 if auto_refresh:
-    time.sleep(120)
-    st.rerun()
+    if hasattr(st, "fragment"):
+        @st.fragment(run_every=120)
+        def _auto_refresh_heartbeat() -> None:
+            st.caption("Auto-refresh active (every 2 mins, non-blocking).")
+            if "last_frag_tick" not in st.session_state:
+                st.session_state["last_frag_tick"] = time.time()
+            elif time.time() - st.session_state["last_frag_tick"] >= 115:
+                st.session_state["last_frag_tick"] = time.time()
+                st.rerun()
+
+        _auto_refresh_heartbeat()
+    else:
+        st.caption("Auto-refresh requires Streamlit >= 1.37; click 'Scan Market Now' to refresh.")
