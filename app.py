@@ -140,6 +140,14 @@ class TradeSignal:
     lot_size: Optional[float]
     confidence: str
     reason: str
+    bias_score: int = 0
+    readiness_pct: int = 0
+    proj_dir: Optional[Literal["LONG", "SHORT"]] = None
+    proj_sl: Optional[float] = None
+    proj_be: Optional[float] = None
+    proj_tp: Optional[float] = None
+    proj_lots: Optional[float] = None
+    is_projected: bool = False
 
 
 def _parse_cal_number(val: object) -> Optional[float]:
@@ -294,11 +302,6 @@ def _score_headline_sentiment(headlines: list[str], entity_terms: tuple[str, ...
 
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_auto_market_stances(events_key: int, dxy_score: float) -> tuple[dict[str, PolicyStance], dict[str, float], dict[str, list[str]]]:
-    """
-    Automatically derives Central Bank Stances and Commodity Macro Biases
-    from live Google News RSS, Yahoo Finance headlines, ForexFactory surprises,
-    and DXY/US10Y macro flow.
-    """
     _ = events_key
     events = fetch_live_calendar()
     now_utc = datetime.now(timezone.utc)
@@ -567,6 +570,77 @@ def detect_trend(row: pd.Series, cfg: ModeConfig) -> Literal["UPTREND", "DOWNTRE
     return "CHOPPY"
 
 
+def compute_bias_and_readiness(
+    htf_trend: str,
+    trend: str,
+    fund_bias: str,
+    adx_val: float,
+    rsi_val: float,
+    adx_min: float,
+    news_blocked: bool,
+    session_ok: bool,
+    action: str,
+) -> tuple[int, int]:
+    """Returns (bias_score [-100..+100], readiness_pct [0..100])."""
+    score = 0
+    score += 35 if htf_trend == "UPTREND" else (-35 if htf_trend == "DOWNTREND" else 0)
+    score += 35 if trend == "UPTREND" else (-35 if trend == "DOWNTREND" else 0)
+    score += 20 if fund_bias == "BULLISH" else (-20 if fund_bias == "BEARISH" else 0)
+    if rsi_val >= 55:
+        score += 10
+    elif rsi_val <= 45:
+        score -= 10
+    score = max(-100, min(100, score))
+
+    if news_blocked:
+        return score, 0
+    if action in ("BUY", "SELL"):
+        return score, 100
+
+    ready = 15 if session_ok else 5
+    if adx_val >= adx_min:
+        ready += 25
+    if htf_trend in ("UPTREND", "DOWNTREND") and htf_trend == trend:
+        ready += 35
+        if (htf_trend == "UPTREND" and fund_bias != "BEARISH") or (htf_trend == "DOWNTREND" and fund_bias != "BULLISH"):
+            ready += 15
+    elif htf_trend in ("UPTREND", "DOWNTREND") or trend in ("UPTREND", "DOWNTREND"):
+        ready += 15
+    return score, min(95, ready)
+
+
+def compute_currency_strength(
+    charts: dict[str, pd.DataFrame],
+    stance: dict[str, PolicyStance],
+    dxy_score: float,
+) -> pd.DataFrame:
+    """Ranks USD, EUR, GBP, JPY, AUD, CAD from strongest to weakest using live price ROC + CB stance."""
+    raw: dict[str, float] = {ccy: 0.0 for ccy in ["USD", "EUR", "GBP", "JPY", "AUD", "CAD"]}
+    pair_map = [
+        ("EURUSD=X", "EUR", "USD"),
+        ("GBPUSD=X", "GBP", "USD"),
+        ("USDJPY=X", "USD", "JPY"),
+        ("AUDUSD=X", "AUD", "USD"),
+        ("USDCAD=X", "USD", "CAD"),
+    ]
+    for sym, base, quote in pair_map:
+        df = charts.get(sym)
+        if df is not None and len(df) >= 16:
+            c0 = float(df["Close"].iloc[-16])
+            c1 = float(df["Close"].iloc[-1])
+            pct = ((c1 - c0) / c0) * 100.0 if c0 else 0.0
+            raw[base] += pct * 10.0
+            raw[quote] -= pct * 10.0
+
+    for ccy, st_val in stance.items():
+        if ccy in raw:
+            raw[ccy] += 1.5 if st_val == "HAWKISH" else (-1.5 if st_val == "DOVISH" else 0.0)
+    raw["USD"] += dxy_score * 0.75
+
+    rows = [{"Currency": k, "Strength": round(v, 2)} for k, v in raw.items()]
+    return pd.DataFrame(rows).sort_values("Strength", ascending=True)
+
+
 def generate_signal(
     ticker: str,
     df: pd.DataFrame,
@@ -594,39 +668,73 @@ def generate_signal(
         htf_ind = add_indicators(htf_df, cfg)
         htf_trend = detect_trend(htf_ind.iloc[-1], cfg)
 
+    session_ok, session_name = in_killzone(now_utc)
+    if not cfg.enforce_killzone:
+        session_ok = True
+
+    risk_cash = account_balance * (risk_pct / 100.0)
+    atr = float(curr["ATR"]) if not pd.isna(curr["ATR"]) else 0.0
+
+    def _calc_lots(stop_dist: float) -> float:
+        if stop_dist <= 0:
+            return 0.01
+        if ticker in COMMODITY_TICKERS:
+            return max(0.01, round(risk_cash / (stop_dist * 100.0), 2))
+        pip_val = 10.0 if not ticker.upper().startswith("USD") else (1000.0 / price if "JPY" in ticker.upper() else 10.0 / price)
+        return max(0.01, round(risk_cash / ((stop_dist / pip) * pip_val), 2))
+
+    # Compute projected 1:3 levels whenever 1H & 15m are aligned (even while stalking)
+    proj_dir: Optional[Literal["LONG", "SHORT"]] = None
+    proj_sl = proj_be = proj_tp = proj_lots = None
+    if atr > 0 and htf_trend == trend and trend in ("UPTREND", "DOWNTREND"):
+        if trend == "UPTREND":
+            swing_low = float(ind["Low"].iloc[-10:].min())
+            p_dist = min(max(cfg.atr_sl_mult * atr, (price - swing_low) + 0.2 * atr), cfg.atr_sl_cap * atr)
+            proj_dir = "LONG"
+            proj_sl = round(price - p_dist, decimals)
+            proj_be = round(price + p_dist * cfg.be_r_trigger, decimals)
+            proj_tp = round(price + p_dist * cfg.rr_ratio, decimals)
+            proj_lots = _calc_lots(p_dist)
+        else:
+            swing_high = float(ind["High"].iloc[-10:].max())
+            p_dist = min(max(cfg.atr_sl_mult * atr, (swing_high - price) + 0.2 * atr), cfg.atr_sl_cap * atr)
+            proj_dir = "SHORT"
+            proj_sl = round(price + p_dist, decimals)
+            proj_be = round(price - p_dist * cfg.be_r_trigger, decimals)
+            proj_tp = round(price - p_dist * cfg.rr_ratio, decimals)
+            proj_lots = _calc_lots(p_dist)
+
     def _wait(reason: str, conf: str = "LOW") -> tuple[TradeSignal, pd.DataFrame]:
+        b_score, r_pct = compute_bias_and_readiness(
+            htf_trend, trend, f_report.bias, adx_val, rsi_val, cfg.adx_min,
+            f_report.news_blocked, session_ok, "WAIT",
+        )
         return TradeSignal(
             ticker, label, "WAIT", htf_trend, trend, f_report.bias,
             round(price, decimals), round(adx_val, 1), round(rsi_val, 1),
             round(pdh, decimals) if pdh else None, round(pdl, decimals) if pdl else None,
             None, None, None, None, None, None, conf, reason,
+            b_score, r_pct, proj_dir, proj_sl, proj_be, proj_tp, proj_lots, proj_dir is not None,
         ), ind
 
     if f_report.news_blocked:
         return _wait(f_report.reason, "NONE")
-    session_ok, session_name = in_killzone(now_utc)
     if cfg.enforce_killzone and not session_ok:
         return _wait(f"{session_name} - waiting for 11:00-20:00 Dubai GST", "NONE")
     if len(ind) < cfg.ema_slow + 5:
         return _wait("Not enough candles for 200 EMA.")
-    atr = float(curr["ATR"])
-    if trend == "CHOPPY" or np.isnan(atr) or atr <= 0:
-        return _wait(f"Choppy range (ADX {adx_val:.1f} < {cfg.adx_min})", "NONE")
+    if np.isnan(atr) or atr <= 0 or adx_val < cfg.adx_min:
+        return _wait(f"Low trend strength (ADX {adx_val:.1f} < {cfg.adx_min})", "NONE")
+    if trend == "CHOPPY":
+        return _wait(f"EMA transition / mixed structure (ADX {adx_val:.1f})", "NONE")
     if htf_trend != trend:
         return _wait(f"MTF mismatch ({cfg.htf_interval}={htf_trend} vs {cfg.interval}={trend})")
 
-    risk_cash = account_balance * (risk_pct / 100.0)
     candle_range = max(float(curr["High"] - curr["Low"]), 1e-9)
     lower_wick = min(float(curr["Open"]), price) - float(curr["Low"])
     upper_wick = float(curr["High"]) - max(float(curr["Open"]), price)
     prior_5_low = float(ind["Low"].iloc[-6:-1].min())
     prior_5_high = float(ind["High"].iloc[-6:-1].max())
-
-    def _calc_lots(stop_dist: float) -> float:
-        if ticker in COMMODITY_TICKERS:
-            return max(0.01, round(risk_cash / (stop_dist * 100.0), 2))
-        pip_val = 10.0 if not ticker.upper().startswith("USD") else (1000.0 / price if "JPY" in ticker.upper() else 10.0 / price)
-        return max(0.01, round(risk_cash / ((stop_dist / pip) * pip_val), 2))
 
     swept_low = float(curr["Low"]) < prior_5_low or float(curr["Low"]) <= float(curr["EMA_fast"])
     bull_rejection = (lower_wick / candle_range >= 0.35) or (price > float(prev["High"]))
@@ -639,14 +747,21 @@ def generate_signal(
             return _wait(f"Blocked by PDH ({round(pdh, decimals)}) < 1.5R away")
         conf = "HIGH" if (f_report.bias == "BULLISH" and adx_val >= 25) else "MEDIUM"
         dist_units = stop_dist / pip
+        b_score, r_pct = compute_bias_and_readiness(
+            htf_trend, trend, f_report.bias, adx_val, rsi_val, cfg.adx_min,
+            False, session_ok, "BUY",
+        )
+        sl_p = round(price - stop_dist, decimals)
+        be_p = round(price + stop_dist * cfg.be_r_trigger, decimals)
+        tp_p = round(price + stop_dist * cfg.rr_ratio, decimals)
+        lots = _calc_lots(stop_dist)
         return TradeSignal(
             ticker, label, "BUY", htf_trend, trend, f_report.bias,
             round(price, decimals), round(adx_val, 1), round(rsi_val, 1),
             round(pdh, decimals) if pdh else None, round(pdl, decimals) if pdl else None,
-            round(price - stop_dist, decimals), round(price + stop_dist * cfg.be_r_trigger, decimals),
-            round(price + stop_dist * cfg.rr_ratio, decimals),
-            f"{dist_units:.1f}{unit}", f"{dist_units * cfg.rr_ratio:.1f}{unit}",
-            _calc_lots(stop_dist), conf, f"Liquidity Sweep BUY ({conf} | Fund: {f_report.bias})",
+            sl_p, be_p, tp_p, f"{dist_units:.1f}{unit}", f"{dist_units * cfg.rr_ratio:.1f}{unit}",
+            lots, conf, f"Liquidity Sweep BUY ({conf} | Fund: {f_report.bias})",
+            b_score, r_pct, "LONG", sl_p, be_p, tp_p, lots, False,
         ), ind
 
     swept_high = float(curr["High"]) > prior_5_high or float(curr["High"]) >= float(curr["EMA_fast"])
@@ -660,14 +775,21 @@ def generate_signal(
             return _wait(f"Blocked by PDL ({round(pdl, decimals)}) < 1.5R away")
         conf = "HIGH" if (f_report.bias == "BEARISH" and adx_val >= 25) else "MEDIUM"
         dist_units = stop_dist / pip
+        b_score, r_pct = compute_bias_and_readiness(
+            htf_trend, trend, f_report.bias, adx_val, rsi_val, cfg.adx_min,
+            False, session_ok, "SELL",
+        )
+        sl_p = round(price + stop_dist, decimals)
+        be_p = round(price - stop_dist * cfg.be_r_trigger, decimals)
+        tp_p = round(price - stop_dist * cfg.rr_ratio, decimals)
+        lots = _calc_lots(stop_dist)
         return TradeSignal(
             ticker, label, "SELL", htf_trend, trend, f_report.bias,
             round(price, decimals), round(adx_val, 1), round(rsi_val, 1),
             round(pdh, decimals) if pdh else None, round(pdl, decimals) if pdl else None,
-            round(price + stop_dist, decimals), round(price - stop_dist * cfg.be_r_trigger, decimals),
-            round(price - stop_dist * cfg.rr_ratio, decimals),
-            f"{dist_units:.1f}{unit}", f"{dist_units * cfg.rr_ratio:.1f}{unit}",
-            _calc_lots(stop_dist), conf, f"Liquidity Sweep SELL ({conf} | Fund: {f_report.bias})",
+            sl_p, be_p, tp_p, f"{dist_units:.1f}{unit}", f"{dist_units * cfg.rr_ratio:.1f}{unit}",
+            lots, conf, f"Liquidity Sweep SELL ({conf} | Fund: {f_report.bias})",
+            b_score, r_pct, "SHORT", sl_p, be_p, tp_p, lots, False,
         ), ind
 
     return _wait(f"MTF aligned ({trend}); waiting for liquidity sweep + rejection")
@@ -685,6 +807,7 @@ def apply_correlation_guard(signals: list[TradeSignal]) -> tuple[list[TradeSigna
                         s.pair, s.label, "WAIT", s.htf_trend, s.trend, s.fundamental_bias,
                         s.price, s.adx, s.rsi, s.pdh, s.pdl, None, None, None, None, None, None,
                         "LOW", f"USD Correlation Guard ({usd_dir} cap {MAX_USD_CORRELATED_SIGNALS}/{MAX_USD_CORRELATED_SIGNALS})",
+                        s.bias_score, s.readiness_pct, s.proj_dir, s.proj_sl, s.proj_be, s.proj_tp, s.proj_lots, True,
                     )
                 )
                 continue
@@ -701,19 +824,49 @@ def build_plotly_chart(ind: pd.DataFrame, s: TradeSignal) -> go.Figure:
     fig.add_trace(go.Scatter(x=recent.index, y=recent["EMA_mid"], name="EMA50", line=dict(color="#f59e0b", width=1.3)))
     fig.add_trace(go.Scatter(x=recent.index, y=recent["EMA_slow"], name="EMA200", line=dict(color="#a855f7", width=1.1, dash="dot")))
 
-    if s.stop_loss and s.take_profit and s.breakeven_trigger:
-        fig.add_hrect(y0=min(s.price, s.stop_loss), y1=max(s.price, s.stop_loss), fillcolor="rgba(239,68,68,0.15)", line_width=0)
-        fig.add_hrect(y0=min(s.price, s.take_profit), y1=max(s.price, s.take_profit), fillcolor="rgba(16,185,129,0.15)", line_width=0)
-        fig.add_hline(y=s.stop_loss, line_dash="dash", line_color="#ef4444", annotation_text=f"SL {s.stop_loss}")
-        fig.add_hline(y=s.breakeven_trigger, line_dash="dot", line_color="#fde68a", annotation_text=f"BE {s.breakeven_trigger}")
-        fig.add_hline(y=s.take_profit, line_dash="dash", line_color="#10b981", annotation_text=f"TP {s.take_profit}")
+    sl_val = s.stop_loss or s.proj_sl
+    be_val = s.breakeven_trigger or s.proj_be
+    tp_val = s.take_profit or s.proj_tp
+    prefix = "Proj " if (s.action == "WAIT" and sl_val is not None) else ""
 
+    if sl_val and tp_val and be_val:
+        opacity = 0.08 if s.action == "WAIT" else 0.16
+        fig.add_hrect(y0=min(s.price, sl_val), y1=max(s.price, sl_val), fillcolor=f"rgba(239,68,68,{opacity})", line_width=0)
+        fig.add_hrect(y0=min(s.price, tp_val), y1=max(s.price, tp_val), fillcolor=f"rgba(16,185,129,{opacity})", line_width=0)
+        fig.add_hline(y=sl_val, line_dash="dash", line_color="#ef4444", annotation_text=f"{prefix}SL {sl_val}", annotation_font_size=10)
+        fig.add_hline(y=be_val, line_dash="dot", line_color="#fde68a", annotation_text=f"{prefix}BE {be_val}", annotation_font_size=10)
+        fig.add_hline(y=tp_val, line_dash="dash", line_color="#10b981", annotation_text=f"{prefix}TP {tp_val}", annotation_font_size=10)
+
+    bias_tag = "LONG" if s.bias_score >= 30 else ("SHORT" if s.bias_score <= -30 else "FLAT")
     fig.update_layout(
-        title=f"{s.label} | {s.action} | {s.trend} (ADX {s.adx})",
+        title=dict(text=f"{s.label} | {s.action} | {bias_tag} ({s.bias_score:+d}%)", font=dict(size=13)),
         template="plotly_dark",
-        height=300,
-        margin=dict(l=10, r=10, t=35, b=10),
+        height=315,
+        margin=dict(l=10, r=10, t=55, b=10),
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=dict(size=10)),
+    )
+    return fig
+
+
+def build_strength_chart(strength_df: pd.DataFrame) -> go.Figure:
+    colors = ["#10b981" if v >= 0.5 else ("#ef4444" if v <= -0.5 else "#6b7280") for v in strength_df["Strength"]]
+    fig = go.Figure(
+        go.Bar(
+            x=strength_df["Strength"],
+            y=strength_df["Currency"],
+            orientation="h",
+            marker_color=colors,
+            text=[f"{v:+.2f}" for v in strength_df["Strength"]],
+            textposition="outside",
+        )
+    )
+    fig.update_layout(
+        title="Live Currency Strength (Strongest vs Weakest)",
+        template="plotly_dark",
+        height=230,
+        margin=dict(l=10, r=30, t=40, b=10),
+        xaxis=dict(zeroline=True, zerolinecolor="#9ca3af", title="Relative Strength Score"),
+        yaxis=dict(title=""),
     )
     return fig
 
@@ -762,6 +915,7 @@ with st.spinner("Scanning live Forex, Commodities, DXY/10Y, News & Economic Cale
             charts[ticker] = ind
 
     signals, usd_counts = apply_correlation_guard(raw_signals)
+    strength_df = compute_currency_strength(charts, stance, dxy_score)
 
 with st.sidebar:
     st.divider()
@@ -812,7 +966,7 @@ else:
     st.info(f"No High-Impact Forex or Crude Oil Inventory releases in the next {news_window_label}.")
 
 if upcoming_events:
-    with st.expander(f"Upcoming Economic Calendar ({len(upcoming_events)} events in next {news_window_label})", expanded=True):
+    with st.expander(f"Upcoming Economic Calendar ({len(upcoming_events)} events in next {news_window_label})", expanded=False):
         cal_rows = [
             {
                 "Countdown": _format_countdown((ev.timestamp_utc - now_utc).total_seconds()),
@@ -840,21 +994,52 @@ if active:
                 f"SL (-1R): `{s.stop_loss}` ({s.stop_dist_label}) | BE (+1.5R): `{s.breakeven_trigger}` | TP (+3R): `{s.take_profit}` ({s.target_dist_label})"
             )
 
-table_df = pd.DataFrame([
-    {
-        "Asset": s.label, "Signal": s.action, "Price": s.price,
-        f"{cfg.htf_interval.upper()}/{cfg.interval.upper()}": f"{s.htf_trend} / {s.trend}",
-        "Fund": s.fundamental_bias, "ADX/RSI": f"{s.adx} / {s.rsi}",
-        "SL (-1R)": f"{s.stop_loss} ({s.stop_dist_label})" if s.stop_loss else "-",
-        "BE (+1.5R)": f"{s.breakeven_trigger}" if s.breakeven_trigger else "-",
-        "TP (+3R)": f"{s.take_profit} ({s.target_dist_label})" if s.take_profit else "-",
-        "Lots": s.lot_size if s.lot_size else "-",
-        "Reasoning": s.reason,
-    }
-    for s in signals
-])
-st.dataframe(table_df, use_container_width=True, hide_index=True)
+# Suggestion 2: Live Currency Strength Meter
+st.plotly_chart(build_strength_chart(strength_df), use_container_width=True)
 
+# Suggestion 1 + 4: 3x3 Long vs Short Trend Heatmap + Setup Readiness + Projected 1:3 Plan
+st.subheader("Market Trend Heatmap & Setup Readiness")
+heat_cols = st.columns(3)
+for idx, s in enumerate(signals):
+    with heat_cols[idx % 3]:
+        if s.bias_score >= 40:
+            dir_badge = f"🟢 LONG BIAS ({s.bias_score:+d}%)"
+        elif s.bias_score <= -40:
+            dir_badge = f"🔴 SHORT BIAS ({s.bias_score:+d}%)"
+        elif abs(s.bias_score) >= 15:
+            dir_badge = f"🟡 MIXED / PULLBACK ({s.bias_score:+d}%)"
+        else:
+            dir_badge = f"⚪ CHOPPY / NEUTRAL ({s.bias_score:+d}%)"
+
+        with st.container(border=True):
+            st.markdown(f"**{s.label}** — `{s.price}` &nbsp;|&nbsp; {dir_badge}")
+            st.progress(s.readiness_pct / 100.0, text=f"Setup Readiness: {s.readiness_pct}% | {s.htf_trend} / {s.trend} | Fund: {s.fundamental_bias}")
+            if s.proj_dir and s.proj_sl and s.proj_be and s.proj_tp:
+                tag = "ACTIVE" if s.action in ("BUY", "SELL") else "Projected"
+                st.caption(
+                    f"**{tag} 1:3 {s.proj_dir}** | Lots: `{s.proj_lots}` | "
+                    f"SL: `{s.proj_sl}` | BE: `{s.proj_be}` | TP: `{s.proj_tp}`"
+                )
+            else:
+                st.caption(s.reason)
+
+with st.expander("Detailed Signal Table (Raw View)", expanded=False):
+    table_df = pd.DataFrame([
+        {
+            "Asset": s.label, "Signal": s.action, "Price": s.price,
+            f"{cfg.htf_interval.upper()}/{cfg.interval.upper()}": f"{s.htf_trend} / {s.trend}",
+            "Fund": s.fundamental_bias, "ADX/RSI": f"{s.adx} / {s.rsi}",
+            "SL (-1R)": f"{s.stop_loss} ({s.stop_dist_label})" if s.stop_loss else (f"Proj {s.proj_sl}" if s.proj_sl else "-"),
+            "BE (+1.5R)": f"{s.breakeven_trigger}" if s.breakeven_trigger else (f"Proj {s.proj_be}" if s.proj_be else "-"),
+            "TP (+3R)": f"{s.take_profit} ({s.target_dist_label})" if s.take_profit else (f"Proj {s.proj_tp}" if s.proj_tp else "-"),
+            "Lots": s.lot_size if s.lot_size else (s.proj_lots if s.proj_lots else "-"),
+            "Reasoning": s.reason,
+        }
+        for s in signals
+    ])
+    st.dataframe(table_df, use_container_width=True, hide_index=True)
+
+# Keep exact 3x3 Line Graph layout with projected 1:3 zones
 st.subheader("Live Interactive Charts")
 chart_cols = st.columns(3)
 for idx, s in enumerate(signals):
